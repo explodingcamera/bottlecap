@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Barrier};
 use std::task::{Context, Poll, Waker};
 use std::thread;
@@ -185,6 +185,42 @@ fn old_timestamps_cannot_recreate_reclaimed_state() {
     ] {
         let now = start + Duration::from_nanos(elapsed);
         assert_eq!(shared.check_at(&key, now), expected);
+    }
+    let shared = shared.with_clock(|| start);
+    assert_eq!(shared.check(&3), Err(Duration::from_nanos(10)));
+}
+
+#[test]
+fn clock_driven_checks_refresh_after_concurrent_pruning() {
+    let start = Instant::now();
+    let later = start + Duration::from_secs(1);
+    for (consume, batch) in [(true, false), (true, true), (false, false), (false, true)] {
+        let prune = Barrier::new(2);
+        let first = AtomicBool::new(true);
+        let limiter = KeyedLimiter::new(Quota::per_second(1)).with_clock(|| {
+            if first.swap(false, Relaxed) {
+                prune.wait();
+                prune.wait();
+                start
+            } else {
+                later
+            }
+        });
+        assert_eq!(limiter.check_at(&0, start), Ok(()));
+        thread::scope(|scope| {
+            let check = scope.spawn(|| match (consume, batch) {
+                (true, false) => limiter.check(&1).map_err(Rejection::from),
+                (true, true) => limiter.check_n(&1, 1),
+                (false, false) => limiter.peek(&1).map_err(Rejection::from),
+                (false, true) => limiter.peek_n(&1, 1),
+            });
+            prune.wait();
+            let removed = limiter.prune_at(later);
+            prune.wait();
+            assert_eq!(removed, 1);
+            assert_eq!(check.join().unwrap(), Ok(()));
+        });
+        assert_eq!(limiter.len(), usize::from(consume));
     }
 }
 

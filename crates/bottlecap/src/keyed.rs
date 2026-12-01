@@ -31,7 +31,7 @@ impl<K: Eq + Hash> KeyedLimiter<K> {
     }
 }
 
-impl<K: Eq + Hash, S: BuildHasher + Clone> KeyedLimiter<K, S> {
+impl<K: Eq + Hash, S: BuildHasher> KeyedLimiter<K, S> {
     /// Create a keyed limiter with a custom hash builder.
     ///
     /// Use collision-resistant hashing for untrusted keys.
@@ -51,7 +51,7 @@ impl<K: Eq + Hash, S: BuildHasher + Clone> KeyedLimiter<K, S> {
     }
 }
 
-impl<K: Eq + Hash + Clone, S: BuildHasher + Clone, C: Clock> KeyedLimiter<K, S, C> {
+impl<K: Eq + Hash + Clone, S: BuildHasher, C: Clock> KeyedLimiter<K, S, C> {
     /// The rate and burst configuration shared by all keys.
     pub fn quota(&self) -> Quota {
         Quota(self.quota)
@@ -174,7 +174,8 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone, C: Clock> KeyedLimiter<K, S, 
     where
         K: Borrow<Q>,
     {
-        self.check_at(key, self.clock.now())
+        self.state
+            .check_at::<true, Q>(&self.quota, key, self.clock.now(), Some(&self.clock))
     }
 
     /// Consume one request for a key at the supplied time.
@@ -187,7 +188,7 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone, C: Clock> KeyedLimiter<K, S, 
     where
         K: Borrow<Q>,
     {
-        self.state.check_at::<true, Q>(&self.quota, key, now)
+        self.state.check_at::<true, Q>(&self.quota, key, now, None)
     }
 
     /// Consume a batch of `requests` for a key atomically.
@@ -204,7 +205,13 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone, C: Clock> KeyedLimiter<K, S, 
     where
         K: Borrow<Q>,
     {
-        self.check_n_at(key, requests, self.clock.now())
+        self.state.check_n_at::<true, Q>(
+            &self.quota,
+            key,
+            requests,
+            self.clock.now(),
+            Some(&self.clock),
+        )
     }
 
     /// Consume a batch of `requests` for a key at the supplied time.
@@ -218,12 +225,8 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone, C: Clock> KeyedLimiter<K, S, 
     where
         K: Borrow<Q>,
     {
-        if requests == 0 {
-            return Ok(());
-        }
         self.state
-            .check_at::<true, Q>(&self.quota.batch(requests)?, key, now)
-            .map_err(Rejection::from)
+            .check_n_at::<true, Q>(&self.quota, key, requests, now, None)
     }
 
     /// Check one request without counting it toward the limit or storing the key.
@@ -234,7 +237,8 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone, C: Clock> KeyedLimiter<K, S, 
     where
         K: Borrow<Q>,
     {
-        self.peek_at(key, self.clock.now())
+        self.state
+            .check_at::<false, Q>(&self.quota, key, self.clock.now(), Some(&self.clock))
     }
 
     /// Check one request at the supplied time without counting it toward the limit.
@@ -247,7 +251,7 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone, C: Clock> KeyedLimiter<K, S, 
     where
         K: Borrow<Q>,
     {
-        self.state.check_at::<false, Q>(&self.quota, key, now)
+        self.state.check_at::<false, Q>(&self.quota, key, now, None)
     }
 
     /// Check a batch without counting it toward the limit or storing the key.
@@ -262,7 +266,13 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone, C: Clock> KeyedLimiter<K, S, 
     where
         K: Borrow<Q>,
     {
-        self.peek_n_at(key, requests, self.clock.now())
+        self.state.check_n_at::<false, Q>(
+            &self.quota,
+            key,
+            requests,
+            self.clock.now(),
+            Some(&self.clock),
+        )
     }
 
     /// Check a batch at the supplied time without counting it toward the limit.
@@ -276,12 +286,8 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone, C: Clock> KeyedLimiter<K, S, 
     where
         K: Borrow<Q>,
     {
-        if requests == 0 {
-            return Ok(());
-        }
         self.state
-            .check_at::<false, Q>(&self.quota.batch(requests)?, key, now)
-            .map_err(Rejection::from)
+            .check_n_at::<false, Q>(&self.quota, key, requests, now, None)
     }
 
     /// Wait for and consume one request for a key using an async sleep function.

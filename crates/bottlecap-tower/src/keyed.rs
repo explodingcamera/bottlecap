@@ -90,7 +90,7 @@ impl<K, H, C, E: Clone> Clone for KeyedLimiterLayer<K, H, C, E> {
 impl<K, H, C> KeyedLimiterLayer<K, H, C>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
-    H: BuildHasher + Clone,
+    H: BuildHasher,
     C: Clock,
 {
     /// Create a layer that reads keys from request extensions.
@@ -118,7 +118,7 @@ where
     }
 }
 
-impl<H: BuildHasher + Clone, C: Clock> KeyedLimiterLayer<String, H, C, HeaderKey> {
+impl<H: BuildHasher, C: Clock> KeyedLimiterLayer<String, H, C, HeaderKey> {
     /// Create a layer that limits requests by a header's string value.
     ///
     /// Missing, repeated, empty, or invalid values receive HTTP 500 without consuming allowance,
@@ -138,7 +138,7 @@ impl<H: BuildHasher + Clone, C: Clock> KeyedLimiterLayer<String, H, C, HeaderKey
     }
 }
 
-impl<H: BuildHasher + Clone, C: Clock> KeyedLimiterLayer<IpAddr, H, C, IpKey> {
+impl<H: BuildHasher, C: Clock> KeyedLimiterLayer<IpAddr, H, C, IpKey> {
     /// Create a layer that limits requests by client IP.
     ///
     /// IPv6 addresses are grouped by /64 prefix. Peer addresses are read from
@@ -318,7 +318,7 @@ where
 impl<K, H, C, E> Policy for KeyedLimiterLayer<K, H, C, E>
 where
     K: Eq + Hash + Clone + Borrow<E::Query>,
-    H: BuildHasher + Clone,
+    H: BuildHasher,
     C: Clock,
     E: ExtractKey<K>,
 {

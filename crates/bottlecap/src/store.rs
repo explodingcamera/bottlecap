@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use hashbrown::HashTable;
 
-use crate::{DefaultHashBuilder, Gcra, Instant};
+use crate::{Clock, DefaultHashBuilder, Gcra, Instant, Rejection};
 
 const SHARDS: usize = 4096;
 const SHARDS_PER_CHUNK: usize = 64;
@@ -354,9 +354,15 @@ impl<K: Eq + Hash, S: BuildHasher> ShardedStore<K, S> {
             }),
         }
     }
-}
 
-impl<K: Eq + Hash + Clone, S: BuildHasher + Clone> ShardedStore<K, S> {
+    #[inline]
+    fn shard_index(&self, hash: u64) -> usize {
+        // Dense maps use low bits for indexing and high bits for fingerprints.
+        // Select shards from the middle to avoid giving every key in a shard
+        // the same table probe sequence.
+        (hash >> 32) as usize & (self.shards.len() * SHARDS_PER_CHUNK - 1)
+    }
+
     /// Serialize admission of unknown keys to enforce an exact global key limit.
     /// Recheck after locking because another check may have inserted the key.
     /// Reject timestamps older than the last reclamation so a removed key cannot
@@ -367,30 +373,44 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone> ShardedStore<K, S> {
         &self,
         quota: &Gcra,
         key: &Q,
-        now: u64,
+        mut now: u64,
+        mut clock: Option<&dyn Clock>,
         hash: u64,
         index: usize,
     ) -> Result<(), Duration>
     where
         K: Borrow<Q>,
     {
-        let mut capacity = self.insertion.lock().expect("limiter state poisoned");
-        if let Some(chunk) = self.shards[index / SHARDS_PER_CHUNK].get() {
-            let entries = chunk[index % SHARDS_PER_CHUNK]
-                .0
-                .read()
-                .expect("limiter state poisoned");
-            if let Some(arrival) = entries.get::<Q>(hash, key) {
-                return if CONSUME {
-                    quota.check_atomic(now, arrival)
-                } else {
-                    quota.check(now, arrival.load(Relaxed)).map(|_| ())
-                };
+        let mut capacity = loop {
+            let capacity = self.insertion.lock().expect("limiter state poisoned");
+            if let Some(chunk) = self.shards[index / SHARDS_PER_CHUNK].get() {
+                let entries = chunk[index % SHARDS_PER_CHUNK]
+                    .0
+                    .read()
+                    .expect("limiter state poisoned");
+                if let Some(arrival) = entries.get::<Q>(hash, key) {
+                    return if CONSUME {
+                        quota.check_atomic(now, arrival)
+                    } else {
+                        quota.check(now, arrival.load(Relaxed)).map(|_| ())
+                    };
+                }
             }
-        }
-        if now < capacity.reclaimed_at {
-            return Err(Duration::from_nanos(capacity.reclaimed_at - now));
-        }
+            if now >= capacity.reclaimed_at {
+                break capacity;
+            }
+            let reclaimed_at = capacity.reclaimed_at;
+            let Some(clock) = clock.take() else {
+                return Err(Duration::from_nanos(reclaimed_at - now));
+            };
+            // Resample outside the mutex. Retry once so sustained cleanup
+            // cannot keep this check in the admission loop.
+            drop(capacity);
+            now = now.max(clock.now().0);
+            if now < reclaimed_at {
+                return Err(Duration::from_nanos(reclaimed_at - now));
+            }
+        };
         if let Some(max) = capacity.max_keys
             && capacity.used >= max
             && now >= capacity.cleanup_at
@@ -511,7 +531,7 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone> ShardedStore<K, S> {
         K: Borrow<Q>,
     {
         let hash = self.hasher.hash_one(key);
-        let index = (hash >> 32) as usize & (self.shards.len() * SHARDS_PER_CHUNK - 1);
+        let index = self.shard_index(hash);
         if let Some(chunk) = self.shards[index / SHARDS_PER_CHUNK].get() {
             let entries = chunk[index % SHARDS_PER_CHUNK]
                 .0
@@ -532,7 +552,7 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone> ShardedStore<K, S> {
         K: Borrow<Q>,
     {
         let hash = self.hasher.hash_one(key);
-        let index = (hash >> 32) as usize & (self.shards.len() * SHARDS_PER_CHUNK - 1);
+        let index = self.shard_index(hash);
         let mut capacity = self.insertion.lock().expect("limiter state poisoned");
         let Some(chunk) = self.shards[index / SHARDS_PER_CHUNK].get() else {
             return false;
@@ -624,6 +644,27 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone> ShardedStore<K, S> {
         self.prune_locked(&mut capacity, now.0, Some(0))
     }
 
+    /// Check multiple requests atomically, without accessing storage for zero
+    /// requests or counts above the quota's burst.
+    #[inline]
+    pub(crate) fn check_n_at<const CONSUME: bool, Q: Eq + Hash + ToOwned<Owned = K> + ?Sized>(
+        &self,
+        quota: &Gcra,
+        key: &Q,
+        requests: u32,
+        now: Instant,
+        clock: Option<&dyn Clock>,
+    ) -> Result<(), Rejection>
+    where
+        K: Borrow<Q>,
+    {
+        if requests == 0 {
+            return Ok(());
+        }
+        self.check_at::<CONSUME, Q>(&quota.batch(requests)?, key, now, clock)
+            .map_err(Rejection::from)
+    }
+
     /// Check requests without taking the insertion mutex for existing keys.
     /// A shard read lock protects timestamps during atomic request-budget updates.
     /// Release that lock before entering the missing-key path to preserve lock order.
@@ -633,15 +674,13 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone> ShardedStore<K, S> {
         quota: &Gcra,
         key: &Q,
         now: Instant,
+        clock: Option<&dyn Clock>,
     ) -> Result<(), Duration>
     where
         K: Borrow<Q>,
     {
         let hash = self.hasher.hash_one(key);
-        // Dense maps use low bits for indexing and high bits for fingerprints.
-        // Select shards from the middle so sharing a builder does not force
-        // every key in a dense shard into the same table probe sequence.
-        let index = (hash >> 32) as usize & (self.shards.len() * SHARDS_PER_CHUNK - 1);
+        let index = self.shard_index(hash);
         {
             if let Some(chunk) = self.shards[index / SHARDS_PER_CHUNK].get() {
                 let shard = &chunk[index % SHARDS_PER_CHUNK];
@@ -655,7 +694,7 @@ impl<K: Eq + Hash + Clone, S: BuildHasher + Clone> ShardedStore<K, S> {
                 }
             }
         }
-        self.check_missing::<CONSUME, Q>(quota, key, now.0, hash, index)
+        self.check_missing::<CONSUME, Q>(quota, key, now.0, clock, hash, index)
     }
 }
 
@@ -830,14 +869,20 @@ mod tests {
         let quota = Quota::per_second(1).with_burst(2).0;
         let start = Instant(0);
         for key in 0u64..8192 {
-            assert_eq!(store.check_at::<true, _>(&quota, &key, start), Ok(()));
+            assert_eq!(store.check_at::<true, _>(&quota, &key, start, None), Ok(()));
         }
         let cursor = store.insertion.lock().unwrap().prune_cursor;
         let later = start + Duration::from_secs(1);
         // Keep one key in the next batch active while all other keys refill.
         let active = cursor as u64;
-        assert_eq!(store.check_at::<true, _>(&quota, &active, later), Ok(()));
-        assert_eq!(store.check_at::<true, _>(&quota, &8192, later), Ok(()));
+        assert_eq!(
+            store.check_at::<true, _>(&quota, &active, later, None),
+            Ok(())
+        );
+        assert_eq!(
+            store.check_at::<true, _>(&quota, &8192, later, None),
+            Ok(())
+        );
         assert_eq!(store.len(), 4098);
         assert_eq!(store.remaining_at(&quota, &active, later), 1);
         assert_eq!(
@@ -1011,14 +1056,20 @@ mod tests {
             for wave in 0..8 {
                 let now = Instant(wave * interval * 2);
                 for id in 0..1024 {
-                    assert_eq!(store.check_at::<true, _>(&quota, &key(id), now), Ok(()));
+                    assert_eq!(
+                        store.check_at::<true, _>(&quota, &key(id), now, None),
+                        Ok(())
+                    );
                 }
                 assert_eq!(store.len(), 1024);
                 assert_eq!(Arc::strong_count(&live), 1025);
 
                 let later = now + Duration::from_nanos(interval);
                 for id in 0..3 {
-                    assert_eq!(store.check_at::<true, _>(&quota, &key(id), later), Ok(()));
+                    assert_eq!(
+                        store.check_at::<true, _>(&quota, &key(id), later, None),
+                        Ok(())
+                    );
                 }
                 match cleanup {
                     "prune" => assert_eq!(store.prune_at(later), 1021),
@@ -1028,7 +1079,10 @@ mod tests {
                         }
                     }
                     _ => {
-                        assert_eq!(store.check_at::<true, _>(&quota, &key(1024), later), Ok(()));
+                        assert_eq!(
+                            store.check_at::<true, _>(&quota, &key(1024), later, None),
+                            Ok(())
+                        );
                         assert_eq!(store.len(), 4);
                         assert!(store.reset(&key(1024)));
                     }
@@ -1037,7 +1091,7 @@ mod tests {
                 assert_eq!(Arc::strong_count(&live), 4);
                 for id in 0..3 {
                     assert_eq!(
-                        store.check_at::<true, _>(&quota, &key(id), later),
+                        store.check_at::<true, _>(&quota, &key(id), later, None),
                         Err(Duration::from_nanos(interval))
                     );
                 }
