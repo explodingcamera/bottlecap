@@ -56,7 +56,7 @@ rapidhash = "4.5"
 
 actix-web = { version = "4", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["tokio"] }
-http = { version = "1.5", default-features = false, features = ["std"] }
+http = { version = "1.6", default-features = false, features = ["std"] }
 pin-project-lite = "0.2"
 tonic = { version = "0.14", default-features = false, features = ["server"] }
 tower = { version = "0.5", default-features = false }

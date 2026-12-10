@@ -399,17 +399,12 @@ impl<K: Eq + Hash, S: BuildHasher> ShardedStore<K, S> {
             if now >= capacity.reclaimed_at {
                 break capacity;
             }
-            let reclaimed_at = capacity.reclaimed_at;
             let Some(clock) = clock.take() else {
-                return Err(Duration::from_nanos(reclaimed_at - now));
+                return Err(Duration::from_nanos(capacity.reclaimed_at - now));
             };
-            // Resample outside the mutex. Retry once so sustained cleanup
-            // cannot keep this check in the admission loop.
+            // Read the custom clock outside the mutex and retry once.
             drop(capacity);
             now = now.max(clock.now().0);
-            if now < reclaimed_at {
-                return Err(Duration::from_nanos(reclaimed_at - now));
-            }
         };
         if let Some(max) = capacity.max_keys
             && capacity.used >= max
