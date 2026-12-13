@@ -40,7 +40,7 @@ members = ["crates/*"]
 default-members = [".", "crates/bottlecap"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.98"
 repository = "https://github.com/explodingcamera/bottlecap"

@@ -21,4 +21,4 @@ hashbrown.workspace = true
 rapidhash = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["time"] }
+tokio = { version = "1.54.2", features = ["time"] }
